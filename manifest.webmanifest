@@ -1,0 +1,22 @@
+{
+  "name": "ชั้นหนังสือ — อ่านแปลไทย",
+  "short_name": "ชั้นหนังสือ",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["fullscreen", "standalone"],
+  "background_color": "#f6f1e7",
+  "theme_color": "#f6f1e7",
+  "orientation": "any",
+  "icons": [
+    {"src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png"},
+    {"src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png"},
+    {"src": "icons/icon-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ],
+  "share_target": {
+    "action": "./share",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {"files": [{"name": "images", "accept": ["image/*", ".epub", "application/epub+zip"]}]}
+  }
+}
