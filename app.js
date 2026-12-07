@@ -52,6 +52,14 @@ const DEFAULT_RULES = `คุณคือนักแปลนิยายมื
 6. ตัวเอียง/ตัวหนา: คงแท็ก <i>…</i> และ <b>…</b> ไว้ตรงคำที่ตรงกันในคำแปล
 7. ชื่อและศัพท์เฉพาะ: ใช้ตามอภิธานศัพท์เสมอ ชื่อใหม่ให้ถอดเสียงแบบอ่านง่าย แล้วใส่ใน new_terms`;
 
+// Appended for Opus only, outside the editable rules, so it also reaches users with saved settings.
+const OPUS_STYLE = `สำนวนที่ต้องการ: เรียบง่าย กระชับ แต่ยังงาม
+- ยึดน้ำเสียงและจังหวะของผู้เขียน ต้นฉบับห้วนก็ห้วน ต้นฉบับพรรณนายาวก็ให้ภาพครบและไหลลื่น
+- เลือกคำที่ตรงและมีภาพชัดคำเดียว แทนการซ้อนคำหรือขยายความ
+- ตัดคำฟุ่มเฟือยในภาษาไทย เช่น "ทำการ" "มีความ" "ในการที่จะ" "ซึ่ง" และสรรพนามหรือคำเชื่อมที่ละได้โดยความไม่หาย
+- อย่าอธิบายมุก คำประชด หรือนัยที่ผู้เขียนปล่อยให้ผู้อ่านคิดเอง
+- ความกระชับอยู่ที่ถ้อยคำเท่านั้น เนื้อหา ภาพ และการย้ำคำที่ผู้เขียนตั้งใจต้องอยู่ครบ`;
+
 const Settings = {
   v: {
     apiKey: '', ttsKey: '', theme: 'paper', fs: 19, lh: 1.75, mx: 22, layout: 'scroll', mode: 'th',
@@ -272,7 +280,7 @@ function mergeTerms(book, terms) {
 async function translateWithClaude(book, engine, paras, idxs, prevContext) {
   const model = Settings.v.models[engine];
   const items = idxs.map(i => ({ i, t: paras[i].t === 'h' ? 'heading' : 'para', en: paras[i].en }));
-  const system = Settings.v.rules + '\n\n' + (glossaryBlock(book) || '(ยังไม่มีอภิธานศัพท์)') +
+  const system = Settings.v.rules + (engine === 'opus' ? '\n\n' + OPUS_STYLE : '') + '\n\n' + (glossaryBlock(book) || '(ยังไม่มีอภิธานศัพท์)') +
     `\n\nรูปแบบคำตอบ: ตอบเป็น JSON อย่างเดียว ไม่มีข้อความอื่น\n{"th":[{"i":<เลขเดิม>,"th":"<คำแปล>"}...ครบทุกรายการตามลำดับ], "new_terms":[{"en":"ชื่อ/ศัพท์ใหม่","th":"คำแปลที่ใช้","note":"ประเภท หรือระดับภาษาที่เลือก"}]}\nnew_terms ใส่เฉพาะชื่อเฉพาะ/ศัพท์เฉพาะของโลกในเรื่องที่ยังไม่มีในอภิธานศัพท์`;
   const user = (prevContext ? `บริบทก่อนหน้า (ไม่ต้องแปล):\n${prevContext}\n\n` : '') + `หนังสือ: ${book.title}${book.author ? ' — ' + book.author : ''}\nแปลรายการต่อไปนี้:\n` + JSON.stringify(items);
   const text = await Claude.call({ model, system, messages: [{ role: 'user', content: user }], max_tokens: 16000 });
