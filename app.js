@@ -65,10 +65,13 @@ const Settings = {
   v: {
     apiKey: '', ttsKey: '', theme: 'paper', fs: 19, lh: 1.75, mx: 22, layout: 'scroll', mode: 'th',
     models: { haiku: 'claude-haiku-5-5', sonnet: 'claude-sonnet-5-5', opus: 'claude-opus-5-5' },
-    price: { haiku: [1, 5], sonnet: [3, 15], opus: [5, 25] }, thb: 35,
+    price: { haiku: [0.1, 0.5], sonnet: [2, 10], opus: [4, 20] }, thb: 35,
     rules: DEFAULT_RULES, speechRate: 1, speechLang: 'th', ttsVoice: 'th-TH-Neural2-C', ttsPrice: 16, ttsRate: 1,
   },
-  async load() { const s = await DB.get('kv', 'settings'); if (s) this.v = { ...this.v, ...s, models: { ...this.v.models, ...(s.models || {}) }, price: { ...this.v.price, ...(s.price || {}) } }; this.apply(); },
+  async load() { const s = await DB.get('kv', 'settings'); if (s) this.v = { ...this.v, ...s, models: { ...this.v.models, ...(s.models || {}) }, price: { ...this.v.price, ...(s.price || {}) } };
+    const stale = { haiku: [1, 5], sonnet: [3, 15], opus: [5, 25] }, now = { haiku: [0.1, 0.5], sonnet: [2, 10], opus: [4, 20] };
+    if (s) for (const k in stale) if (String(this.v.price[k]) === String(stale[k]) && this.v.models[k] === `claude-${k}-5-5`) this.v.price[k] = now[k];
+    this.apply(); },
   save() { this.apply(); return DB.put('kv', 'settings', this.v); },
   apply() {
     const r = document.documentElement.style; r.setProperty('--fs', this.v.fs + 'px'); r.setProperty('--lh', this.v.lh); r.setProperty('--mx', this.v.mx + 'px');
