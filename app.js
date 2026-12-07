@@ -98,9 +98,9 @@ const SEP_RE = /^[\s*•·~#⁂◆◇❖✦✧—–-]+$/;
 function extractParas(doc) {
   const body = doc.body || doc.querySelector('body') || doc.documentElement;
   const sel = 'h1,h2,h3,h4,h5,h6,p,li,blockquote,hr,div';
-  const els = $$(sel, body).filter(el => {
+  const els = $$(sel + ',img,image', body).filter(el => {
     const t = el.localName;
-    if (t === 'hr') return true;
+    if (t === 'hr' || t === 'img' || t === 'image') return true;
     if (t === 'div' || t === 'blockquote' || t === 'li') {
       // only leaf-ish containers that hold text directly
       if (el.querySelector('p,h1,h2,h3,h4,h5,h6,div,li,blockquote')) return false;
@@ -108,16 +108,19 @@ function extractParas(doc) {
     if (el.parentElement && el.parentElement.closest('p,h1,h2,h3,h4,h5,h6')) return false;
     return true;
   });
-  const paras = [];
+  const paras = []; let pics = [];
+  const push = p => { if (pics.length) { p.img = pics; pics = []; } paras.push(p); };
   for (const el of els) {
     const t = el.localName;
-    if (t === 'hr') { if (paras.length && paras.at(-1).t !== 's') paras.push({ t: 's', en: '* * *' }); continue; }
+    if (t === 'img' || t === 'image') { const src = el.getAttribute('src') || el.getAttribute('xlink:href') || el.getAttribute('href'); if (src && !/^[a-z]+:/i.test(src)) pics.push(src); continue; }
+    if (t === 'hr') { if (paras.length && paras.at(-1).t !== 's') push({ t: 's', en: '* * *' }); continue; }
     const html = cleanInline(el).replace(/\s+/g, ' ').trim();
     const txt = strip(html).trim();
     if (!txt) continue;
-    if (SEP_RE.test(txt) && txt.length < 12) { paras.push({ t: 's', en: '* * *' }); continue; }
-    paras.push({ t: /^h\d$/.test(t) ? 'h' : 'p', en: html });
+    if (SEP_RE.test(txt) && txt.length < 12) { push({ t: 's', en: '* * *' }); continue; }
+    push({ t: /^h\d$/.test(t) ? 'h' : 'p', en: html });
   }
+  if (pics.length) { if (paras.length) paras.at(-1).after = pics; else paras.orphans = pics; }
   return paras;
 }
 function parseXml(text, type = 'application/xhtml+xml') {
@@ -137,7 +140,27 @@ async function shrinkImage(blob, w = 360) {
     c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); return c.toDataURL('image/jpeg', .82);
   } catch { return null; }
 }
-async function importEpub(file) {
+async function loadImage(zip, path, type) {
+  const f = zip.file(path); if (!f) return null;
+  try {
+    let blob = new Blob([await f.async('uint8array')], { type: type || (/\.svg$/i.test(path) ? 'image/svg+xml' : /\.png$/i.test(path) ? 'image/png' : 'image/jpeg') });
+    let w = 0, h = 0;
+    if (!/svg/.test(blob.type)) {
+      const bmp = await createImageBitmap(blob); w = bmp.width; h = bmp.height;
+      if (blob.size > 400e3 || w > 1600) { // maps need detail, but keep storage sane
+        const k = Math.min(1, 1600 / w); const c = document.createElement('canvas'); c.width = w = Math.round(w * k); c.height = h = Math.round(h * k);
+        const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); g.drawImage(bmp, 0, 0, w, h);
+        blob = await new Promise(r => c.toBlob(r, 'image/jpeg', .85));
+      }
+    }
+    const src = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(blob); });
+    return { src, w, h };
+  } catch (e) { console.warn('image', path, e); return null; }
+}
+function figs(list) {
+  return (list || []).map(m => `<figure class="fig"><img src="${m.src}"${m.w ? ` width="${m.w}" height="${m.h}"` : ''} alt="ภาพประกอบ"></figure>`).join('');
+}
+async function parseEpub(file) {
   const zip = await JSZip.loadAsync(file);
   const read = p => zip.file(p)?.async('string');
   const cont = parseXml(await read('META-INF/container.xml'), 'application/xml');
@@ -163,17 +186,44 @@ async function importEpub(file) {
     if (cv && zip.file(cv.href)) cover = await shrinkImage(await zip.file(cv.href).async('blob'));
   } catch { }
   const chapters = [];
+  const types = {}; for (const m of Object.values(man)) types[m.href] = m.type;
+  const coverHref = (Object.values(man).find(m => m.props.includes('cover-image')) || man[[...opf.getElementsByTagNameNS('*', 'meta')].find(m => m.getAttribute('name') === 'cover')?.getAttribute('content')])?.href;
+  const cache = {};
+  const load = async (base, list) => { const out = []; for (const rel of list) { const path = resolvePath(base, rel); const m = await (cache[path] ??= loadImage(zip, path, types[path])); if (m) out.push(m); } return out; };
+  let carry = []; // images from picture-only pages (maps etc.) go in front of the next chapter
   for (const it of spine) {
     if (!/x?html/.test(it.type || 'html') || it.props.includes('nav') || /^(contents|table of contents)$/i.test(labels[it.href] || '')) continue;
     const src = await read(it.href); if (!src) continue;
     const paras = extractParas(parseXml(src));
     const words = paras.reduce((n, p) => n + strip(p.en).split(/\s+/).length, 0);
-    if (!paras.length || (words < 4 && !labels[it.href])) continue;
+    if (!paras.length || (words < 4 && !labels[it.href])) {
+      const lost = (paras.orphans || paras.flatMap(p => [...(p.img || []), ...(p.after || [])])).filter(rel => resolvePath(it.href, rel) !== coverHref);
+      carry.push(...await load(it.href, lost)); continue;
+    }
+    for (const p of paras) { if (p.img) p.img = await load(it.href, p.img); if (p.after) p.after = await load(it.href, p.after); }
+    if (carry.length) { paras[0].img = [...carry, ...(paras[0].img || [])]; carry = []; }
     let ttl = labels[it.href] || strip(paras.find(p => p.t === 'h')?.en || '') || `ส่วนที่ ${chapters.length + 1}`;
     chapters.push({ title: ttl.slice(0, 120), paras });
   }
   if (!chapters.length) throw new Error('ไม่พบเนื้อหาในไฟล์ EPUB นี้ (อาจล็อก DRM)');
-  return saveNewBook({ title, author, cover, chapters, source: 'epub' });
+  if (carry.length) { const last = chapters.at(-1).paras.at(-1); last.after = [...(last.after || []), ...carry]; }
+  return { title, author, cover, chapters, source: 'epub' };
+}
+async function importEpub(file) { return saveNewBook(await parseEpub(file)); }
+// add pictures to a book imported before images were supported, keeping its translations
+async function addImagesFromEpub(book, file) {
+  const parsed = await parseEpub(file);
+  const key = paras => paras.map(p => p.en).join('\n');
+  const byText = new Map(parsed.chapters.map(c => [key(c.paras), c.paras]));
+  let matched = 0, images = 0;
+  for (let i = 0; i < book.chapters.length; i++) {
+    const old = await DB.get('chap', book.id + ':' + i); const neu = old && byText.get(key(old));
+    if (!neu) continue;
+    matched++;
+    old.forEach((p, k) => { for (const f of ['img', 'after']) if (neu[k][f]?.length) { p[f] = neu[k][f]; images += neu[k][f].length; } });
+    await DB.put('chap', book.id + ':' + i, old);
+  }
+  return { matched, images };
 }
 async function saveNewBook({ title, author, cover, chapters, source }) {
   const id = uid();
@@ -542,6 +592,7 @@ const Views = {
         <div class="row" style="margin-top:10px"><button class="btn sm" id="glSave">บันทึก</button><span class="small mut">แก้แล้ว กด “แปลบทนี้ใหม่” ในหน้าอ่านเพื่อใช้กับบทที่แปลไปแล้ว</span></div>
       </div>
       ${book.source === 'images' ? `<div class="section"><h3>เพิ่มหน้า</h3><button class="btn sm ghost" onclick="$('#moreImg').click()">เพิ่มภาพแคปต่อท้ายเล่มนี้</button><input type="file" id="moreImg" accept="image/*" multiple hidden></div>` : ''}
+      ${book.source === 'epub' ? `<div class="section"><h3>ภาพในเล่ม</h3><p class="small mut" style="margin-top:0">ถ้านำเข้าเล่มนี้ไว้ก่อนแล้วภาพไม่ขึ้น เลือกไฟล์ EPUB เดิมอีกครั้ง คำแปลและตำแหน่งที่อ่านยังอยู่</p><button class="btn sm ghost" onclick="$('#imgEpub').click()">เติมภาพจากไฟล์ EPUB</button><input type="file" id="imgEpub" accept=".epub,application/epub+zip" hidden></div>` : ''}
       <div class="section"><h3>อื่นๆ</h3><div class="row">
         <button class="btn sm ghost" onclick="Export.sheet('${id}')">Export PDF</button>
         <button class="btn sm ghost" id="del" style="color:#b33">ลบหนังสือ</button></div></div>
@@ -564,6 +615,7 @@ const Views = {
         render();
       };
       $('#del').onclick = async () => { if (confirm('ลบ “' + book.title + '” รวมคำแปลทั้งหมด?')) { Jobs.cancelBook(id); await deleteBook(id); App.go('#/'); } };
+      const ie = $('#imgEpub'); if (ie) ie.onchange = async e => { const f = e.target.files[0]; if (!f) return; toast('กำลังดึงภาพ…', 30000); try { const r = await addImagesFromEpub(book, f); toast(!r.matched ? 'ไฟล์นี้ไม่ตรงกับหนังสือเล่มนี้' : r.images ? `เติมภาพแล้ว ${r.images} ภาพ` : 'ไม่พบภาพประกอบในไฟล์นี้', 4000); } catch (er) { toast(er.message, 5000); } e.target.value = ''; };
       const mi = $('#moreImg'); if (mi) mi.onchange = async e => { const f = [...e.target.files]; if (!f.length) return; toast('กำลังอ่านภาพ…', 8000); try { const nb = await appendImagesToBook(book, f, (d, n) => toast(`อ่านแล้ว ${d}/${n}`, 8000)); Object.assign(book, nb); render(); toast('เพิ่มหน้าแล้ว'); } catch (er) { toast(er.message, 5000); } };
       App.refreshJobs();
     };
@@ -803,7 +855,7 @@ const Reader = {
     if (this.paras[0]?.t === 'h' && strip(this.paras[0].en).trim().toLowerCase() === c.title.trim().toLowerCase()) start = 1;
     const thTitle = start === 1 && this.tr?.th?.[0] ? strip(this.tr.th[0]) : null;
     this.rt.innerHTML = `<h2 class="ch">${Settings.v.mode === 'en' ? esc(c.title) : esc(thTitle || c.title)}${Settings.v.mode !== 'en' && thTitle ? `<span class="en">${esc(c.title)}</span>` : ''}</h2>` +
-      this.paras.map((p, i) => i < start ? '' : this.pHtml(p, i)).join('') +
+      this.paras.map((p, i) => figs(p.img) + (i < start ? '' : this.pHtml(p, i)) + figs(p.after)).join('') +
       `<div class="chnav">${ci > 0 ? `<button class="btn ghost" onclick="Reader.load(${ci - 1})">‹ บทก่อน</button>` : '<span></span>'}${ci < b.chapters.length - 1 ? `<button class="btn" onclick="Reader.load(${ci + 1})">บทต่อไป ›</button>` : '<span class="mut">จบเล่ม</span>'}</div>`;
     for (const w of $$('.w', this.rt)) if (this.saved.has(w.textContent.toLowerCase())) w.classList.add('saved');
     if (keep) requestAnimationFrame(() => { this.layoutPaged(); this.restore(at, pos); });
@@ -1081,10 +1133,12 @@ const Export = {
       html += `<section><h2>${esc(tr?.th?.[0] && paras[0]?.t === 'h' ? strip(tr.th[0]) : b.chapters[i].title)}</h2>`;
       const used = [];
       paras.forEach((p, k) => {
-        if (k === 0 && p.t === 'h') return;
-        if (p.t === 's') { html += '<p class="sep">* * *</p>'; return; }
+        html += figs(p.img);
+        if (k === 0 && p.t === 'h') { html += figs(p.after); return; }
+        if (p.t === 's') { html += '<p class="sep">* * *</p>' + figs(p.after); return; }
         const th = tr?.th?.[k]; const cls = p.t === 'h' ? 'h' : '';
         html += `<p class="${cls}">${th ?? p.en}</p>`; if (mode === 'bi') html += `<p class="en ${cls}">${p.en}</p>`;
+        html += figs(p.after);
         const tx = strip(p.en).toLowerCase(); vocab.forEach(v => { if (!used.includes(v) && new RegExp('\\b' + v.word.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b').test(tx)) used.push(v); });
       });
       if (used.length) html += `<div class="voc"><b>คำศัพท์ในบทนี้</b>${used.map(v => `<div><b>${esc(v.word)}</b> ${esc(v.reading || '')} — ${esc(v.meaning || '')}</div>`).join('')}</div>`;
@@ -1095,6 +1149,7 @@ const Export = {
       @media screen{#printarea{display:none}}
       @media print{@page{margin:18mm 16mm}#app,#toast,.scrim,.sheet{display:none!important}body *{visibility:visible}body{background:#fff;color:#111}
       #printarea{display:block;font-family:'Sarabun',sans-serif;font-size:12pt;line-height:1.7}
+      #printarea .fig{text-align:center;margin:4mm 0;page-break-inside:avoid}#printarea .fig img{max-width:100%;max-height:220mm;height:auto}
       #printarea .pcover{text-align:center;page-break-after:always;padding-top:30mm}#printarea .pcover img{max-width:60%;max-height:120mm}
       #printarea h1{font-size:26pt}#printarea h2{font-size:17pt;text-align:center;margin:0 0 10mm;page-break-after:avoid}
       #printarea section{page-break-before:always}#printarea p{margin:0 0 .6em;text-indent:1.4em;orphans:2;widows:2}
