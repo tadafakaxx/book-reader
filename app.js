@@ -308,7 +308,7 @@ const Free = {
 
 /* ============================== Translator (job queue) ============================== */
 function sanitizeTh(h) {
-  return String(h ?? '').replace(/<(?!\/?(i|b)>)[^>]*>/gi, '').replace(/&(?!(amp|lt|gt|quot|#39);)/g, '&amp;');
+  return String(h ?? '').replace(/<(?!\/?(i|b)>)[^>]*>/gi, '').replace(/<(?!\/?(i|b)>)/gi, '&lt;').replace(/&(?!(amp|lt|gt|quot|#39);)/g, '&amp;');
 }
 function glossaryBlock(book) {
   const g = (book.glossary || []).filter(x => x.en && x.th);
@@ -541,11 +541,14 @@ const Views = {
   addSheet() {
     Sheet.open(`<h3>เพิ่มหนังสือ</h3>
       <button class="btn" style="width:100%;margin-bottom:10px" onclick="$('#fEpub').click()">${ic('book')} ไฟล์ EPUB</button>
-      <button class="btn ghost" style="width:100%" onclick="$('#fImg').click()">ภาพแคปหน้าจอ (เลือกได้หลายรูป)</button>
+      <button class="btn ghost" style="width:100%;margin-bottom:10px" onclick="$('#fImg').click()">ภาพแคปหน้าจอ (เลือกได้หลายรูป)</button>
+      <button class="btn ghost" style="width:100%" onclick="$('#fMove').click()">ไฟล์จากเครื่องอื่น (แปลแล้ว)</button>
+      <input type="file" id="fMove" accept=".json,application/json" hidden>
       <p class="small mut">ภาพแคปต้องใช้ Claude API key เพื่ออ่านตัวหนังสือในภาพ · เรียงตามเวลาที่แคป<br>EPUB ต้องเป็นไฟล์ที่ไม่ล็อก DRM</p>
       <input type="file" id="fEpub" accept=".epub,application/epub+zip" hidden>
       <input type="file" id="fImg" accept="image/*" multiple hidden>`);
     $('#fEpub').onchange = async e => { const f = e.target.files[0]; if (!f) return; Sheet.close(); toast('กำลังเปิดไฟล์…'); try { const b = await importEpub(f); toast('เพิ่ม “' + b.title + '” แล้ว'); App.go('#/book/' + b.id); } catch (err) { console.error(err); toast(err.message, 5000); } };
+    $('#fMove').onchange = async e => { const f = e.target.files[0]; if (!f) return; Sheet.close(); toast('กำลังนำเข้า…', 30000); try { const r = await Transfer.load(f); toast(r.merged ? 'อัปเดต “' + r.book.title + '” แล้ว' : 'เพิ่ม “' + r.book.title + '” แล้ว'); App.go('#/book/' + r.book.id); } catch (err) { console.error(err); toast(err.message, 5000); } };
     $('#fImg').onchange = e => { const f = [...e.target.files]; if (f.length) { Sheet.close(); this.importImagesFlow(f); } };
   },
   async importImagesFlow(files) {
@@ -597,6 +600,7 @@ const Views = {
       ${book.source === 'images' ? `<div class="section"><h3>เพิ่มหน้า</h3><button class="btn sm ghost" onclick="$('#moreImg').click()">เพิ่มภาพแคปต่อท้ายเล่มนี้</button><input type="file" id="moreImg" accept="image/*" multiple hidden></div>` : ''}
       ${book.source === 'epub' ? `<div class="section"><h3>ภาพในเล่ม</h3><p class="small mut" style="margin-top:0">ถ้านำเข้าเล่มนี้ไว้ก่อนแล้วภาพไม่ขึ้น เลือกไฟล์ EPUB เดิมอีกครั้ง คำแปลและตำแหน่งที่อ่านยังอยู่</p><button class="btn sm ghost" onclick="$('#imgEpub').click()">เติมภาพจากไฟล์ EPUB</button><input type="file" id="imgEpub" accept=".epub,application/epub+zip" hidden></div>` : ''}
       <div class="section"><h3>อื่นๆ</h3><div class="row">
+        <button class="btn sm ghost" onclick="Transfer.sheet('${id}')">ส่งไปเครื่องอื่น</button>
         <button class="btn sm ghost" onclick="Export.sheet('${id}')">Export PDF</button>
         <button class="btn sm ghost" id="del" style="color:#b33">ลบหนังสือ</button></div></div>
     </div>`;
@@ -1231,6 +1235,85 @@ const Audio_ = {
   },
 };
 
+/* ============================== Move a book between devices ============================== */
+const Transfer = {
+  // book + translations + position + vocab + comments. API keys are never included.
+  async pack(id) {
+    const book = await DB.get('books', id);
+    const chaps = [], trans = [], comments = [];
+    for (let i = 0; i < book.chapters.length; i++) {
+      chaps.push(await DB.get('chap', id + ':' + i));
+      trans.push(await DB.get('trans', id + ':' + i) || null);
+      comments.push(await DB.get('kv', Buddy.key(id, i)) || []);
+    }
+    const vocab = (await DB.all('vocab')).map(x => x[1]).filter(v => v.bookId === id);
+    return { app: 'book-reader', v: 1, book, chaps, trans, comments, vocab };
+  },
+  async sheet(id) {
+    const data = await this.pack(id); const b = data.book;
+    const full = data.trans.filter((t, i) => t && data.chaps[i].every((p, k) => t.th[k] != null || p.t === 's')).length;
+    const name = (b.title.replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 60) || 'book') + '.bookshelf.json';
+    const file = new File([JSON.stringify(data)], name, { type: 'application/json' });
+    const canShare = navigator.canShare?.({ files: [file] });
+    const d = Sheet.open(`<h3>ส่งไปเครื่องอื่น</h3>
+      <p>แปลครบแล้ว <b>${full}/${b.chapters.length}</b> บท · ไฟล์ ${(file.size / 1e6).toFixed(1)} MB</p>
+      ${full < b.chapters.length ? '<p class="small mut">บทที่ยังไม่แปลจะไปแบบภาษาอังกฤษ ถ้าอยากให้ครบ กด “แปลทั้งเล่ม” ก่อนแล้วค่อยส่ง</p>' : ''}
+      ${canShare ? '<button class="btn acc" style="width:100%;margin-bottom:8px" data-a="share">แชร์ / AirDrop</button>' : ''}
+      <button class="btn ${canShare ? 'ghost' : 'acc'}" style="width:100%" data-a="save">บันทึกไฟล์</button>
+      <p class="small mut">ที่เครื่องปลายทาง: ชั้นหนังสือ → เพิ่มหนังสือ → ไฟล์จากเครื่องอื่น · ไม่มี API key ในไฟล์</p>`);
+    d.onclick = e => {
+      const a = e.target.closest('[data-a]')?.dataset.a; if (!a) return;
+      if (a === 'share') navigator.share({ files: [file] }).catch(err => { if (err.name !== 'AbortError') toast('แชร์ไม่ได้ ลองกดบันทึกไฟล์', 4000); });
+      else { const u = URL.createObjectURL(file); const l = document.createElement('a'); l.href = u; l.download = name; document.body.append(l); l.click(); l.remove(); setTimeout(() => URL.revokeObjectURL(u), 30000); }
+    };
+  },
+  // the file comes from outside, so rebuild every value that reaches the page as HTML
+  clean(d) {
+    const ID = /^[a-z0-9_-]{1,40}$/i, ENG = ['free', 'haiku', 'sonnet', 'opus'];
+    if (d?.app !== 'book-reader' || !ID.test(d.book?.id) || !Array.isArray(d.chaps) || !d.chaps.length) throw new Error('ไฟล์นี้ไม่ใช่ไฟล์จากชั้นหนังสือ');
+    const num = x => Number.isFinite(+x) ? +x : 0, str = x => String(x ?? '');
+    const isImg = x => typeof x === 'string' && /^data:image\/[\w.+-]+;base64,[a-z0-9+/=]*$/i.test(x);
+    const pics = l => (Array.isArray(l) ? l : []).filter(m => isImg(m?.src)).map(m => ({ src: m.src, w: num(m.w), h: num(m.h) }));
+    const chaps = d.chaps.map(c => c.map(p => { const q = { t: ['h', 's'].includes(p.t) ? p.t : 'p', en: sanitizeTh(p.en) }; if (p.img) q.img = pics(p.img); if (p.after) q.after = pics(p.after); return q; }));
+    const trans = chaps.map((c, i) => { const t = d.trans?.[i]; return t && ENG.includes(t.engine) ? { engine: t.engine, th: c.map((_, k) => t.th?.[k] == null ? null : sanitizeTh(t.th[k])) } : null; });
+    const b = d.book, at = b.progress?.at;
+    const book = {
+      id: b.id, title: str(b.title), author: str(b.author), cover: isImg(b.cover) ? b.cover : null, source: b.source === 'images' ? 'images' : 'epub',
+      added: num(b.added), opened: num(b.opened), engine: ENG.includes(b.engine) ? b.engine : 'free', registers: str(b.registers),
+      glossary: (b.glossary || []).map(g => ({ en: str(g.en), th: str(g.th), note: str(g.note), auto: !!g.auto })),
+      chapters: chaps.map((c, i) => ({ title: str(b.chapters?.[i]?.title), n: c.length, chars: c.reduce((n, p) => n + strip(p.en).length, 0) })),
+      progress: { ci: Math.min(chaps.length - 1, Math.max(0, num(b.progress?.ci))), frac: num(b.progress?.frac), at: at ? { i: num(at.i), off: num(at.off) } : null }, done: {},
+    };
+    const vocab = (d.vocab || []).filter(v => ID.test(v?.id)).map(v => ({ id: v.id, word: str(v.word), reading: str(v.reading), pos: str(v.pos), meaning: str(v.meaning), ctx: str(v.ctx), sentence: str(v.sentence), bookId: book.id, added: num(v.added), box: num(v.box), due: num(v.due) }));
+    const comments = chaps.map((_, i) => (d.comments?.[i] || []).filter(x => ID.test(x?.id)).map(x => ({ id: x.id, i: num(x.i), ai: !!x.ai, who: str(x.who), text: str(x.text), at: num(x.at) })));
+    return { book, chaps, trans, vocab, comments };
+  },
+  // importing a book that is already here merges: the file's translation wins, local-only work stays
+  async load(file) {
+    let raw; try { raw = JSON.parse(await file.text()); } catch { throw new Error('เปิดไฟล์ไม่ได้'); }
+    const { book, chaps, trans, vocab, comments } = this.clean(raw); const id = book.id;
+    const old = await DB.get('books', id); if (old) Jobs.cancelBook(id);
+    for (let i = 0; i < chaps.length; i++) {
+      const key = id + ':' + i;
+      const [oc, ot] = old ? [await DB.get('chap', key), await DB.get('trans', key)] : [];
+      let t = trans[i];
+      if (ot && oc?.length === chaps[i].length && oc.every((p, k) => p.en === chaps[i][k].en)) t = t ? { engine: t.engine, th: t.th.map((x, k) => x ?? ot.th[k]) } : ot;
+      await DB.put('chap', key, chaps[i]);
+      if (t) { await DB.put('trans', key, t); book.done[i] = t.th.every((x, k) => x != null || chaps[i][k].t === 's') ? t.engine : 'partial'; }
+      else await DB.del('trans', key);
+      if (comments[i].length) { const have = await Buddy.list(Buddy.key(id, i)); const ids = new Set(have.map(x => x.id)); await DB.put('kv', Buddy.key(id, i), [...have, ...comments[i].filter(x => !ids.has(x.id))].sort((a, b) => a.at - b.at)); }
+    }
+    if (old) {
+      for (let i = chaps.length; i < old.chapters.length; i++) { book.chapters[i] = old.chapters[i]; if (old.done[i]) book.done[i] = old.done[i]; }
+      if ((old.opened || 0) > book.opened) { book.progress = old.progress; book.opened = old.opened; }
+      for (const g of old.glossary) if (!book.glossary.some(x => x.en.toLowerCase() === g.en.toLowerCase())) book.glossary.push(g);
+    }
+    await DB.put('books', id, book);
+    for (const v of vocab) if (!await DB.get('vocab', v.id)) await DB.put('vocab', v.id, v);
+    return { book, merged: !!old };
+  },
+};
+
 /* ============================== Export PDF ============================== */
 const Export = {
   async sheet(id) {
@@ -1282,6 +1365,6 @@ const Export = {
 };
 
 /* expose for inline handlers */
-Object.assign(window, { App, Views, Reader, Sheet, Export, Audio_, Buddy, $ });
+Object.assign(window, { App, Views, Reader, Sheet, Export, Audio_, Buddy, Transfer, $ });
 if ('speechSynthesis' in self) speechSynthesis.onvoiceschanged = () => { };
 document.addEventListener('DOMContentLoaded', () => App.start().catch(e => { console.error(e); document.body.innerHTML = '<p style="padding:20px">เปิดแอปไม่ได้: ' + esc(e.message) + '</p>'; }));
