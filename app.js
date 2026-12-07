@@ -13,6 +13,7 @@ const strip = h => String(h ?? '').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const ICON = {
+  home: '<path d="M3 11l9-8 9 8M5 9.5V21h5v-6h4v6h5V9.5"/>',
   back: '<path d="M15 18l-6-6 6-6"/>', toc: '<path d="M4 6h16M4 12h16M4 18h10"/>', aa: '<path d="M3 19l5-14 5 14M5 14h6M15 19l3-8 3 8M16 16.5h4"/>',
   full: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>', lang: '<path d="M4 5h8M8 3v2M5.5 5c1 4 3.5 6.5 6.5 7.5M10.5 5c-1 4-3.5 6.5-6.5 7.5M13 21l4-9 4 9M14.5 18h5"/>',
   play: '<path d="M7 4l13 8-13 8z"/>', pause: '<path d="M7 4v16M17 4v16"/>', star: '<path d="M12 3l2.8 5.8 6.2.9-4.5 4.4 1 6.3L12 17.5 6.5 20.4l1-6.3L3 9.7l6.2-.9z"/>',
@@ -336,7 +337,8 @@ const Jobs = {
         let miss = idxs.filter(i => !map[i]);
         if (miss.length && miss.length < idxs.length) { const r2 = await translateWithClaude(fresh, engine, paras, miss, prev); Object.assign(map, r2.map); }
         for (const i of idxs) if (map[i]) { tr.th[i] = map[i]; st.done++; }
-        if (mergeTerms(fresh, terms)) await DB.put('books', fresh.id, fresh);
+        const latest = await DB.get('books', job.bookId) || fresh; // re-read: reading progress moves while we wait
+        if (mergeTerms(latest, terms)) await DB.put('books', latest.id, latest);
         await save(); this.emit();
       }
     }
@@ -409,20 +411,35 @@ async function appendImagesToBook(book, files, onProg) {
 async function deleteBook(id) { await DB.del('books', id); for (const s of ['chap', 'trans', 'audio']) await DB.delPrefix(s, id + ':'); }
 
 /* ============================== Router / views ============================== */
+const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch { } } };
+function langSeg() {
+  const opts = innerWidth >= 820 ? ['th', 'en', 'side'] : ['th', 'en'];
+  return `<div class="seg" id="langSeg">${opts.map(m => `<button data-lang="${m}" class="${Settings.v.mode === m ? 'on' : ''}">${{ th: 'อ่านไทย', en: 'English', side: 'คู่กัน' }[m]}</button>`).join('')}</div>`;
+}
+function bindLangSeg() {
+  $('#langSeg').onclick = e => { const b = e.target.closest('[data-lang]'); if (!b) return; Settings.v.mode = b.dataset.lang; Settings.save(); $$('#langSeg button').forEach(x => x.classList.toggle('on', x === b)); };
+}
+
 const App = {
   async start() {
     await DB.open(); await Settings.load();
     if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => { });
     window.addEventListener('hashchange', () => this.route());
     Jobs.listeners.add(() => { if (this.view === 'book' || this.view === 'shelf') this.refreshJobs?.(); });
+    const leave = () => { if (this.view === 'read') Reader.saveProgress(); };
+    window.addEventListener('pagehide', leave); document.addEventListener('visibilitychange', () => { if (document.hidden) leave(); });
     await this.checkShared();
+    if (!location.hash && !this.pendingShared) { const last = store.get('br-last'); if (last) history.replaceState(null, '', last); }
     this.route();
   },
   go(h) { location.hash = h; },
   async route() {
+    if (this.view === 'read') Reader.saveProgress();
+    $('#app').onclick = null;
     Audio_.stop(false);
     const h = location.hash.replace(/^#\/?/, ''); const [v, id] = h.split('/');
     document.body.classList.remove('reading');
+    if (v === 'read' && id) store.set('br-last', location.hash); else if (!v || v === 'book') store.set('br-last', '');
     if (v === 'read' && id) return Reader.open(id);
     if (v === 'book' && id) return Views.book(id);
     if (v === 'compare' && id) return Views.compare(id);
@@ -451,6 +468,7 @@ const Views = {
         <button class="icon" title="ตั้งค่า" onclick="App.go('#/settings')">${ic('gear')}</button></div>
       ${!Settings.v.apiKey ? `<div class="section small">ยังไม่ได้ใส่ Claude API key — ตอนนี้ใช้ได้แค่<b>โหมดแปลฟรี</b> และดูศัพท์แบบพื้นฐาน <a href="#/settings">ใส่ key</a></div>` : ''}
       ${due ? `<button class="section row" style="width:100%" onclick="App.go('#/review')"><span class="pill">${due}</span> คำศัพท์ถึงเวลาทบทวน <span class="grow"></span>›</button>` : ''}
+      ${books.length ? `<div style="margin-bottom:16px">${langSeg()}</div>` : ''}
       <div class="shelf">
         ${books.map(b => { const pct = Math.round(((b.progress?.ci || 0) + (b.progress?.frac || 0)) / Math.max(1, b.chapters.length) * 100); return `<button class="bk" onclick="App.go('#/read/${b.id}')">
           <div class="cover">${b.cover ? `<img src="${b.cover}" alt="">` : `<span>${esc(b.title)}</span>`}</div>
@@ -459,6 +477,7 @@ const Views = {
       </div>
       ${!books.length ? `<div class="empty">เริ่มจากกด “เพิ่มหนังสือ” แล้วเลือกไฟล์ .epub<br>หรือภาพแคปหน้าจอหนังสือ</div>` : ''}
     </div>`;
+    if (books.length) bindLangSeg();
     if (App.pendingShared) {
       const f = App.pendingShared; App.pendingShared = null;
       const ep = f.filter(x => /\.epub$/i.test(x.name) || x.type === 'application/epub+zip'), im = f.filter(x => !ep.includes(x));
@@ -505,6 +524,7 @@ const Views = {
       const doneN = book.chapters.filter((c, i) => book.done[i] && book.done[i] !== 'partial').length;
       $('#app').innerHTML = `<div class="page">
       <div class="topbar"><button class="icon" onclick="App.go('#/')">${ic('back')}</button><h1>${esc(book.title)}<small>${esc(book.author)} · ${book.chapters.length} บท · ${(totalChars / 1000).toFixed(0)}k ตัวอักษร</small></h1></div>
+      <div style="margin-bottom:10px">${langSeg()}</div>
       <div class="row" style="margin-bottom:14px"><button class="btn acc grow" onclick="App.go('#/read/${id}')">${ic('book')} อ่าน</button></div>
       <div class="section"><h3>ตัวแปล</h3>
         <div class="seg" id="engSeg">${['free', 'haiku', 'sonnet', 'opus'].map(e => `<button data-e="${e}" class="${book.engine === e ? 'on' : ''}">${engineName(e)}</button>`).join('')}</div>
@@ -526,6 +546,7 @@ const Views = {
         <button class="btn sm ghost" onclick="Export.sheet('${id}')">Export PDF</button>
         <button class="btn sm ghost" id="del" style="color:#b33">ลบหนังสือ</button></div></div>
     </div>`;
+      bindLangSeg();
       const gl = $('#gl');
       const rows = () => { gl.innerHTML = book.glossary.map((g, i) => `<div class="gl-row" data-i="${i}"><input value="${esc(g.en)}" data-k="en" placeholder="อังกฤษ"><input value="${esc(g.th)}" data-k="th" placeholder="ไทย"><button class="icon" style="width:32px;height:40px" data-del="${i}">${ic('x')}</button></div>`).join('') || '<p class="small mut">ยังไม่มีคำ</p>'; };
       rows();
@@ -619,6 +640,10 @@ const Views = {
         <input id="k" type="password" autocomplete="off" placeholder="sk-ant-..." value="${esc(S.apiKey)}">
         <div class="row" style="margin-top:8px"><button class="btn sm" id="kTest">บันทึก + ทดสอบ</button><span id="kRes" class="small mut"></span></div>
         <p class="small mut">ใช้ไปแล้วประมาณ ${fmtTHB(spent)}</p></div>
+      <div class="section"><h3>ลองแปล</h3><p class="small mut" style="margin-top:0">วางภาษาอังกฤษสักย่อหน้าเพื่อดูสำนวน · ใช้คำสั่งแปลที่บันทึกไว้ · Haiku/Sonnet/Opus มีค่า API</p>
+        <textarea id="tryIn" placeholder="Paste English text here"></textarea>
+        <div class="row" style="margin-top:8px"><select id="tryEng" style="width:auto">${['free', 'haiku', 'sonnet', 'opus'].map(e => `<option value="${e}" ${e === (S.apiKey ? 'opus' : 'free') ? 'selected' : ''}>${engineName(e)}</option>`).join('')}</select><button class="btn sm" id="tryGo">แปล</button></div>
+        <div id="tryOut" style="margin-top:10px;line-height:1.75"></div></div>
       <div class="section"><h3>คำสั่งแปล</h3><p class="small mut" style="margin-top:0">ใช้กับ Haiku/Sonnet/Opus ทุกเล่ม (อภิธานศัพท์แยกรายเล่ม)</p>
         <textarea id="rules" style="min-height:260px">${esc(S.rules)}</textarea>
         <div class="row" style="margin-top:8px"><button class="btn sm" id="rSave">บันทึก</button><button class="btn sm ghost" id="rReset">คืนค่าเริ่มต้น</button></div></div>
@@ -633,6 +658,20 @@ const Views = {
         <div class="row"><span>บาท/ดอลลาร์</span><input id="thb" style="width:90px" value="${S.thb}"><button class="btn sm" id="mSave">บันทึก</button></div></div>
       <p class="small mut" style="text-align:center">ข้อมูลทั้งหมด (หนังสือ คำแปล คำศัพท์ key) อยู่ในเครื่องนี้เท่านั้น</p></div>`;
     $('#kTest').onclick = async () => { S.apiKey = $('#k').value.trim(); await Settings.save(); $('#kRes').innerHTML = '<span class="spin"></span>'; try { await Claude.call({ model: S.models.haiku, max_tokens: 20, messages: [{ role: 'user', content: 'ตอบคำว่า OK' }] }); $('#kRes').textContent = '✓ ใช้ได้'; } catch (e) { $('#kRes').textContent = '✗ ' + e.message; } };
+    $('#tryGo').onclick = async () => {
+      const paras = $('#tryIn').value.split('\n').map(x => x.trim()).filter(Boolean).map(x => ({ t: 'p', en: esc(x) }));
+      const engine = $('#tryEng').value, out = $('#tryOut'), btn = $('#tryGo');
+      if (!paras.length) return toast('วางข้อความภาษาอังกฤษก่อน');
+      if (engine !== 'free' && !S.apiKey) return toast('ต้องใส่ Claude API key ก่อน');
+      btn.disabled = true; out.innerHTML = '<span class="spin"></span>';
+      try {
+        let th;
+        if (engine === 'free') th = (await Free.many(paras.map(p => strip(p.en)))).map(esc);
+        else { const { map } = await translateWithClaude({ title: 'ทดลองแปล', glossary: [] }, engine, paras, paras.map((_, i) => i), ''); th = paras.map((_, i) => map[i] || '—'); }
+        out.innerHTML = th.map(t => `<p>${t}</p>`).join('');
+      } catch (e) { out.innerHTML = `<p class="mut">${esc(e.message)}</p>`; }
+      btn.disabled = false;
+    };
     $('#rSave').onclick = async () => { S.rules = $('#rules').value; await Settings.save(); toast('บันทึกแล้ว'); };
     $('#rReset').onclick = () => { $('#rules').value = DEFAULT_RULES; };
     $('#tSave').onclick = async () => { S.ttsKey = $('#tk').value.trim(); S.ttsVoice = $('#tv').value.trim() || 'th-TH-Neural2-C'; S.ttsPrice = +$('#tp').value || 16; await Settings.save(); toast('บันทึกแล้ว'); };
@@ -668,17 +707,19 @@ const Reader = {
     this.book = book; this.saved = new Set((await DB.all('vocab')).map(([, v]) => v.word.toLowerCase()));
     document.body.classList.add('reading');
     $('#app').innerHTML = `<div class="reader hidebars ${Settings.v.layout === 'paged' ? 'paged' : ''}" id="rd">
-      <div class="rbar top"><button class="icon" onclick="App.go('#/book/${id}')">${ic('back')}</button><div class="ttl" id="rTtl"></div>
+      <div class="rbar top"><button class="icon" onclick="App.go('#/book/${id}')">${ic('back')}</button><button class="icon" title="หน้าแรก" onclick="App.go('#/')">${ic('home')}</button><div class="ttl" id="rTtl"></div>
         <button class="icon" title="สารบัญ" id="bToc">${ic('toc')}</button><button class="icon" title="การแสดงผล" id="bAa">${ic('aa')}</button><button class="icon" title="เต็มจอ" id="bFull">${ic('full')}</button></div>
       <div class="rscroll" id="rs"><div class="rtext" id="rt"></div></div>
       <div class="mini-status" id="ms"></div>
+      <button class="fab" id="bMenu" title="เมนู" aria-label="เมนู">${ic('toc')}</button>
       <div class="rbar bot"><div class="prog"><span id="pLbl"></span><input type="range" id="pRange" min="0" max="${book.chapters.length - 1}" value="0" class="grow"><span>${book.chapters.length}</span></div>
-        <div class="botrow"><button class="icon" id="bMode">${ic('lang')}<span id="mLbl"></span></button><button class="icon" id="bAud">${ic('head')}<span>ฟัง</span></button>
+        <div class="prog"><span id="gLbl"></span><input type="range" id="gRange" min="0" max="0" value="0" class="grow" aria-label="ข้ามไปหน้า"><span id="gMax"></span></div>
+        <div class="botrow"><button class="icon" id="bRe">${ic('trans')}<span>แปลใหม่</span></button><button class="icon" id="bMode">${ic('lang')}<span id="mLbl"></span></button><button class="icon" id="bAud">${ic('head')}<span>ฟัง</span></button>
         <button class="icon" onclick="App.go('#/vocab')">${ic('star')}<span>ศัพท์</span></button><button class="icon" id="bMore">${ic('more')}<span>เพิ่มเติม</span></button></div></div>
     </div>`;
     this.el = $('#rd'); this.rs = $('#rs'); this.rt = $('#rt');
     this.bind();
-    await this.load(book.progress?.ci ?? 0, book.progress?.frac || 0);
+    await this.load(book.progress?.ci ?? 0, book.progress?.frac || 0, book.progress?.at);
   },
   setMode(m) { Settings.v.mode = m; Settings.save(); this.el.classList.toggle('side', m === 'side'); $('#mLbl').textContent = { th: 'ไทย', en: 'English', side: 'คู่กัน' }[m]; this.render(true); },
   bind() {
@@ -689,6 +730,10 @@ const Reader = {
     $('#bFull').onclick = () => { const d = document; if (d.fullscreenElement || d.webkitFullscreenElement) (d.exitFullscreen || d.webkitExitFullscreen).call(d); else { const e = d.documentElement; const f = e.requestFullscreen || e.webkitRequestFullscreen; f ? f.call(e).catch(() => toast('เครื่องนี้ไม่รองรับเต็มจอ — เพิ่มลงหน้าจอหลักแทน')) : toast('iPad/iPhone: กดแชร์ → “เพิ่มไปยังหน้าจอโฮม” เพื่อเปิดแบบเต็มจอ', 4500); } };
     $('#pRange').oninput = e => { $('#pLbl').textContent = 'บท ' + (+e.target.value + 1); };
     $('#pRange').onchange = e => this.load(+e.target.value, 0);
+    $('#gRange').oninput = e => { $('#gLbl').textContent = 'หน้า ' + (+e.target.value + 1); };
+    $('#gRange').onchange = e => this.goScreen(+e.target.value);
+    $('#bMenu').onclick = () => { this.toggleBars(true); this.status(); };
+    $('#bRe').onclick = () => this.reSheet();
     // tap / long-press handling
     let lp = null, lpFired = false, sx = 0, sy = 0;
     rs.addEventListener('pointerdown', e => {
@@ -716,7 +761,7 @@ const Reader = {
     let tx = null; rs.addEventListener('touchstart', e => { tx = e.touches[0].clientX; }, { passive: true });
     rs.addEventListener('touchend', e => { if (tx == null || !this.el.classList.contains('paged')) return; const dx = e.changedTouches[0].clientX - tx; if (Math.abs(dx) > 50) this.turn(dx < 0 ? 1 : -1); tx = null; });
     window.onkeydown = e => { if (App.view !== 'read' || Sheet.el) return; if (e.key === 'ArrowRight' || e.key === 'PageDown' || (e.key === ' ' && this.el.classList.contains('paged'))) { e.preventDefault(); this.el.classList.contains('paged') ? this.turn(1) : rs.scrollBy({ top: rs.clientHeight * .9, behavior: 'smooth' }); } if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); this.el.classList.contains('paged') ? this.turn(-1) : rs.scrollBy({ top: -rs.clientHeight * .9, behavior: 'smooth' }); } };
-    window.onresize = () => { if (App.view === 'read') this.layoutPaged(); };
+    window.onresize = () => { if (App.view !== 'read' || this.restoring) return; const { at, frac } = this.book.progress; this.layoutPaged(); this.restore(at, frac); this.status(); };
   },
   toggleBars(show) { const hid = this.el.classList.contains('hidebars'); const want = show ?? hid; this.el.classList.toggle('hidebars', !want); },
   toggleOrig(p) {
@@ -724,15 +769,15 @@ const Reader = {
     if (o) o.remove(); else { const m = Settings.v.mode; const src = m === 'en' ? (this.tr?.th?.[i] ?? '<span class="pending">ยังไม่ได้แปล</span>') : wrapWords(this.paras[i].en); const s = document.createElement('span'); s.className = 'orig'; s.style.fontFamily = m === 'en' ? 'var(--th)' : ''; s.innerHTML = src; p.appendChild(s); }
     this.layoutPaged(true);
   },
-  async load(ci, frac = 0) {
+  async load(ci, frac = 0, at = null) {
     Audio_.stop(false);
+    this.restoring = true; // don't save half-loaded positions over the real one
     ci = Math.max(0, Math.min(ci, this.book.chapters.length - 1));
     this.ci = ci; this.paras = await DB.get('chap', this.book.id + ':' + ci) || [];
     this.tr = await DB.get('trans', this.book.id + ':' + ci);
     $('#rTtl').textContent = this.book.chapters[ci].title; $('#pRange').value = ci; $('#pLbl').textContent = 'บท ' + (ci + 1);
     this.render();
-    requestAnimationFrame(() => { if (this.el.classList.contains('paged')) { this.layoutPaged(); this.goPage(Math.round(frac * (this.pages - 1))); } else this.rs.scrollTop = frac * (this.rs.scrollHeight - this.rs.clientHeight); this.status(); });
-    this.saveProgress();
+    requestAnimationFrame(() => { this.layoutPaged(); this.restore(at, frac); this.restoring = false; this.status(); this.saveProgress(); });
     // auto-translate this + next chapter
     const needs = i => i < this.book.chapters.length && (!this.book.done[i] || this.book.done[i] === 'partial' || this.book.done[i] !== this.book.engine);
     const has = async i => { const t = await DB.get('trans', this.book.id + ':' + i); return t && t.engine === this.book.engine && t.th.every(x => x != null); };
@@ -751,7 +796,7 @@ const Reader = {
     return `<p class="${cls}" data-i="${i}">${inner}</p>`;
   },
   render(keep) {
-    const pos = keep ? this.frac() : null;
+    const pos = keep ? this.frac() : null, at = keep ? this.anchor() : null;
     const b = this.book, ci = this.ci;
     const c = b.chapters[ci];
     let start = 0; // drop duplicated heading if it equals chapter title
@@ -761,19 +806,58 @@ const Reader = {
       this.paras.map((p, i) => i < start ? '' : this.pHtml(p, i)).join('') +
       `<div class="chnav">${ci > 0 ? `<button class="btn ghost" onclick="Reader.load(${ci - 1})">‹ บทก่อน</button>` : '<span></span>'}${ci < b.chapters.length - 1 ? `<button class="btn" onclick="Reader.load(${ci + 1})">บทต่อไป ›</button>` : '<span class="mut">จบเล่ม</span>'}</div>`;
     for (const w of $$('.w', this.rt)) if (this.saved.has(w.textContent.toLowerCase())) w.classList.add('saved');
-    if (keep) requestAnimationFrame(() => { this.layoutPaged(); this.setFrac(pos); });
+    if (keep) requestAnimationFrame(() => { this.layoutPaged(); this.restore(at, pos); });
   },
   onTrans(bookId, ci, tr) {
     if (App.view !== 'read' || this.book?.id !== bookId || this.ci !== ci) return;
     this.tr = tr; if (Settings.v.mode === 'en') return;
+    const at = this.anchor(), f = this.frac();
     for (const p of $$('.p[data-i]', this.rt)) { const i = +p.dataset.i; const th = tr.th[i]; const cur = p.querySelector('.th,.pending'); if (th != null && cur && (cur.classList.contains('pending') || cur.innerHTML !== th)) { const s = document.createElement('span'); s.className = 'th'; s.innerHTML = th; cur.replaceWith(s); } }
     const h = $('h2.ch', this.rt); if (h && this.paras[0]?.t === 'h' && tr.th[0] && !h.querySelector('.en')) h.innerHTML = `${esc(strip(tr.th[0]))}<span class="en">${esc(this.book.chapters[ci].title)}</span>`;
-    this.layoutPaged(true);
+    this.layoutPaged();
+    if (!this.restoring) this.restore(at, f);
+  },
+  // page index (paged mode) of a rect inside the column layout
+  pageOf(r) { return Math.floor((r.left - this.rt.getBoundingClientRect().left) / this.rs.clientWidth + .001); },
+  // first paragraph on screen: survives font, language and translation changes better than a scroll ratio
+  anchor() {
+    const paged = this.el.classList.contains('paged'); const top = this.rs.getBoundingClientRect().top;
+    if (!paged && this.rs.scrollTop < 5) return null;
+    for (const p of $$('.p[data-i]', this.rt)) {
+      if (paged) { const rs = [...p.getClientRects()]; const k = rs.findIndex(r => this.pageOf(r) === this.page); if (k >= 0) return { i: +p.dataset.i, off: k / rs.length }; }
+      else { const r = p.getBoundingClientRect(); if (r.bottom > top + 1) return { i: +p.dataset.i, off: (top - r.top) / r.height }; }
+    }
+    return null;
+  },
+  restore(at, frac) {
+    const p = at && $(`.p[data-i="${at.i}"]`, this.rt);
+    if (!p) this.setFrac(frac);
+    else if (this.el.classList.contains('paged')) { const rs = p.getClientRects(); this.goPage(this.pageOf(rs[Math.min(rs.length - 1, Math.floor(at.off * rs.length + .001))])); }
+    else { const r = p.getBoundingClientRect(); this.rs.scrollTop += r.top - this.rs.getBoundingClientRect().top + at.off * r.height; }
+    this._lastTop = this.rs.scrollTop;
+  },
+  visible() {
+    const paged = this.el.classList.contains('paged'); const box = this.rs.getBoundingClientRect();
+    return $$('.p[data-i]', this.rt).filter(p => { if (paged) return [...p.getClientRects()].some(r => this.pageOf(r) === this.page); const r = p.getBoundingClientRect(); return r.bottom > box.top && r.top < box.bottom; }).map(p => +p.dataset.i);
+  },
+  pageInfo() {
+    if (this.el.classList.contains('paged')) return [this.page, this.pages || 1];
+    const max = this.rs.scrollHeight - this.rs.clientHeight; const n = max > 0 ? Math.ceil(max / (this.rs.clientHeight * .9)) + 1 : 1;
+    return [max > 0 ? Math.round(this.rs.scrollTop / max * (n - 1)) : 0, n];
+  },
+  goScreen(n) {
+    const [, total] = this.pageInfo();
+    this.setFrac(total > 1 ? n / (total - 1) : 0); this._lastTop = this.rs.scrollTop; this.status(); this.saveProgress();
   },
   frac() { if (this.el.classList.contains('paged')) return this.pages > 1 ? this.page / (this.pages - 1) : 0; const rs = this.rs; return rs.scrollHeight > rs.clientHeight ? rs.scrollTop / (rs.scrollHeight - rs.clientHeight) : 0; },
   setFrac(f) { if (this.el.classList.contains('paged')) this.goPage(Math.round(f * (this.pages - 1))); else this.rs.scrollTop = f * (this.rs.scrollHeight - this.rs.clientHeight); },
-  saveProgress() { if (!this.book) return; this.book.progress = { ci: this.ci, frac: this.frac() }; DB.get('books', this.book.id).then(b => { if (b) { b.progress = this.book.progress; DB.put('books', b.id, b); } }); },
-  status() { const f = this.frac(); $('#ms') && ($('#ms').textContent = `${this.book.chapters[this.ci].title} · ${Math.round(f * 100)}%`); },
+  saveProgress() { if (!this.book || this.restoring || App.view !== 'read' || !this.rs?.isConnected) return; this.book.progress = { ci: this.ci, frac: this.frac(), at: this.anchor() }; DB.get('books', this.book.id).then(b => { if (b) { b.progress = this.book.progress; DB.put('books', b.id, b); } }); },
+  status() {
+    if (!$('#ms')) return;
+    const [n, total] = this.pageInfo();
+    $('#ms').textContent = `${this.book.chapters[this.ci].title} · หน้า ${n + 1}/${total}`;
+    const g = $('#gRange'); g.max = total - 1; g.value = n; $('#gLbl').textContent = 'หน้า ' + (n + 1); $('#gMax').textContent = total;
+  },
   layoutPaged(keep) {
     if (!this.el?.classList.contains('paged')) { this.rt.style.cssText = ''; return; }
     const f = keep ? this.frac() : null;
@@ -801,24 +885,54 @@ const Reader = {
       <label class="f">ภาษาหลัก</label><div class="seg">${['th', 'en', 'side'].map(m => `<button data-md="${m}" class="${S.mode === m ? 'on' : ''}">${{ th: 'ไทย', en: 'English', side: 'คู่กัน (จอกว้าง)' }[m]}</button>`).join('')}</div>
       <p class="small mut">แตะย่อหน้าเพื่อดูอีกภาษา · กดค้างที่คำอังกฤษเพื่อดูความหมาย</p>`);
     d.onclick = e => {
-      const b = e.target.closest('button'); if (!b) return; const ds = b.dataset; const keep = true;
+      const b = e.target.closest('button'); if (!b) return; const ds = b.dataset; const at = this.anchor(), f = this.frac();
       if (ds.t) S.theme = ds.t; if (ds.fs) S.fs = Math.max(14, Math.min(30, S.fs + +ds.fs)); if (ds.lh) S.lh = +ds.lh; if (ds.mx) S.mx = +ds.mx;
       if (ds.ly) { S.layout = ds.ly; this.el.classList.toggle('paged', ds.ly === 'paged'); }
       if (ds.md) { Sheet.close(); return this.setMode(ds.md); }
-      Settings.save(); Sheet.close(); this.aaSheet(); requestAnimationFrame(() => { this.layoutPaged(keep); });
+      Settings.save(); Sheet.close(); this.aaSheet(); requestAnimationFrame(() => { this.layoutPaged(); this.restore(at, f); this.status(); });
     };
+  },
+  reSheet() {
+    const d = Sheet.open(`<h3>แปลใหม่</h3>
+      <p class="small mut" style="margin-top:0">ตัวแปลของเล่มนี้: <b>${engineName(this.book.engine)}</b></p>
+      <button class="btn acc" style="width:100%;margin-bottom:8px" data-a="page">แปลหน้านี้ใหม่</button>
+      <button class="btn ghost" style="width:100%" data-a="ch">แปลทั้งบทใหม่</button>`);
+    d.onclick = e => { const a = e.target.closest('[data-a]')?.dataset.a; if (!a) return; Sheet.close(); a === 'page' ? this.retranslatePage() : this.retranslateChapter(); };
+  },
+  retranslateChapter() {
+    const b = this.book, ci = this.ci;
+    DB.del('trans', b.id + ':' + ci).then(() => { this.tr = null; delete b.done[ci]; this.render(true); Jobs.enqueue(b, ci, { force: true, front: true }); toast('กำลังแปลใหม่…'); });
+  },
+  // old text stays on screen until the new translation arrives
+  async retranslatePage() {
+    const book = this.book, ci = this.ci, paras = this.paras, key = book.id + ':' + ci;
+    const ids = this.visible().filter(i => paras[i].t !== 's');
+    if (!ids.length) return toast('หน้านี้ไม่มีข้อความให้แปล');
+    if (book.engine !== 'free' && !Settings.v.apiKey) return toast('ต้องใส่ Claude API key ก่อน');
+    if (this.retrying || Jobs.running?.key === key || Jobs.queue.some(q => q.key === key)) return toast('บทนี้กำลังแปลอยู่ รอสักครู่');
+    this.retrying = true; toast('กำลังแปลหน้านี้ใหม่…', 90000);
+    try {
+      let map = {};
+      if (book.engine === 'free') (await Free.many(ids.map(i => strip(paras[i].en)))).forEach((t, k) => { map[ids[k]] = esc(t); });
+      else map = (await translateWithClaude(book, book.engine, paras, ids, paras.slice(Math.max(0, ids[0] - 2), ids[0]).map(p => strip(p.en)).join('\n'))).map;
+      const tr = await DB.get('trans', key) || { engine: book.engine, th: new Array(paras.length).fill(null) };
+      for (const i of ids) if (map[i]) tr.th[i] = map[i];
+      await DB.put('trans', key, tr); this.onTrans(book.id, ci, tr);
+      toast(Settings.v.mode === 'en' ? 'แปลแล้ว — สลับเป็นภาษาไทยเพื่อดู' : 'แปลหน้านี้ใหม่แล้ว');
+    } catch (e) { toast('แปลไม่สำเร็จ: ' + e.message, 5000); }
+    this.retrying = false;
   },
   moreSheet() {
     const b = this.book;
     const d = Sheet.open(`<h3>${esc(b.chapters[this.ci].title)}</h3>
       <p class="small mut" style="margin-top:0">ตัวแปลของเล่มนี้: <b>${engineName(b.engine)}</b></p>
-      <button class="btn ghost" style="width:100%;margin-bottom:8px" data-a="re">${ic('trans')} แปลบทนี้ใหม่</button>
+      <button class="btn ghost" style="width:100%;margin-bottom:8px" data-a="re">${ic('trans')} แปลใหม่ (หน้านี้ / ทั้งบท)</button>
       <button class="btn ghost" style="width:100%;margin-bottom:8px" data-a="book">อภิธานศัพท์ / ตัวแปล / แปลทั้งเล่ม</button>
       <button class="btn ghost" style="width:100%;margin-bottom:8px" data-a="pdf">Export PDF</button>
       <button class="btn ghost" style="width:100%" data-a="vocab">คลังศัพท์ / แฟลชการ์ด</button>`);
     d.onclick = e => {
       const a = e.target.closest('[data-a]')?.dataset.a; if (!a) return; Sheet.close();
-      if (a === 're') { DB.del('trans', b.id + ':' + this.ci).then(() => { this.tr = null; delete b.done[this.ci]; this.render(); Jobs.enqueue(b, this.ci, { force: true, front: true }); toast('กำลังแปลใหม่…'); }); }
+      if (a === 're') this.reSheet();
       if (a === 'book') App.go('#/book/' + b.id); if (a === 'pdf') Export.sheet(b.id); if (a === 'vocab') App.go('#/vocab');
     };
   },

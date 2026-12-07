@@ -136,3 +136,5 @@ label.f{display:block;margin:12px 0 6px;font-size:14px;color:var(--mut)}
 .mini-status{padding:10px 0 0;background:linear-gradient(transparent,var(--bg) 45%)}
 svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
 .add svg{width:30px;height:30px}
+.fab{position:absolute;right:12px;bottom:calc(var(--safe-b) + 30px);z-index:4;width:42px;height:42px;border-radius:50%;background:var(--card);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;box-shadow:0 4px 14px rgba(0,0,0,.18);opacity:.8}
+.reader:not(.hidebars) .fab{display:none}
