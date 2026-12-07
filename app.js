@@ -247,18 +247,20 @@ function firstStoryChapter(chs) {
 
 /* ============================== Engines ============================== */
 const Claude = {
-  async call({ model, system, messages, max_tokens = 8000 }, tries = 4) {
+  async call({ model, system, messages, max_tokens = 8000, meta }, tries = 4) {
+    let fallback = /^claude-(opus|sonnet)-5-5$/.test(model);
     const key = Settings.v.apiKey; if (!key) throw new Error('ยังไม่ได้ใส่ Claude API key (ตั้งค่า)');
     for (let a = 0; a < tries; a++) {
       let r;
       try {
         r = await fetch('https://api.anthropic.com/v1/messages', {
-          method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
-          body: JSON.stringify({ model, max_tokens, system, messages }),
+          method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true', ...(fallback && { 'anthropic-beta': 'server-side-fallback-2026-07-01' }) },
+          body: JSON.stringify({ model, max_tokens, system, messages, ...(fallback && { fallbacks: 'default' }) }),
         });
       } catch (e) { if (a < tries - 1) { await sleep(1500 * (a + 1)); continue; } throw new Error('เชื่อมต่อไม่ได้ — เช็กอินเทอร์เน็ต'); }
-      if (r.ok) { const j = await r.json(); Usage.add(model, j.usage); return j.content.map(c => c.text || '').join(''); }
+      if (r.ok) { const j = await r.json(); Usage.add(model, j.usage); if (meta) meta.stop = j.stop_reason; return j.content.map(c => c.text || '').join(''); }
       const body = await r.text();
+      if (r.status === 400 && fallback && /fallback|anthropic-beta/i.test(body)) { fallback = false; a--; continue; }
       if ((r.status === 429 || r.status >= 500) && a < tries - 1) { await sleep(4000 * (a + 1)); continue; }
       if (r.status === 401) throw new Error('API key ไม่ถูกต้อง');
       if (r.status === 404 || /model/i.test(body) && r.status === 400) throw new Error('ไม่พบรุ่นโมเดล "' + model + '" — แก้ชื่อรุ่นในตั้งค่า');
@@ -331,16 +333,31 @@ function mergeTerms(book, terms) {
   }
   return added;
 }
-async function translateWithClaude(book, engine, paras, idxs, prevContext) {
+// refused: paragraphs the model declined (left in English, not re-sent). e.skip: this chunk failed, others can go on.
+async function translateWithClaude(book, engine, paras, idxs, prevContext, retried = false) {
   const model = Settings.v.models[engine];
   const items = idxs.map(i => ({ i, t: paras[i].t === 'h' ? 'heading' : 'para', en: paras[i].en }));
   const system = Settings.v.rules + (engine === 'opus' ? '\n\n' + OPUS_STYLE : '') + '\n\n' + (glossaryBlock(book) || '(ยังไม่มีอภิธานศัพท์)') +
     `\n\nรูปแบบคำตอบ: ตอบเป็น JSON อย่างเดียว ไม่มีข้อความอื่น\n{"th":[{"i":<เลขเดิม>,"th":"<คำแปล>"}...ครบทุกรายการตามลำดับ], "new_terms":[{"en":"ชื่อ/ศัพท์ใหม่","th":"คำแปลที่ใช้","note":"ประเภท หรือระดับภาษาที่เลือก"}]}\nnew_terms ใส่เฉพาะชื่อเฉพาะ/ศัพท์เฉพาะของโลกในเรื่องที่ยังไม่มีในอภิธานศัพท์`;
   const user = (prevContext ? `บริบทก่อนหน้า (ไม่ต้องแปล):\n${prevContext}\n\n` : '') + `หนังสือ: ${book.title}${book.author ? ' — ' + book.author : ''}\nแปลรายการต่อไปนี้:\n` + JSON.stringify(items);
-  const text = await Claude.call({ model, system, messages: [{ role: 'user', content: user }], max_tokens: 16000 });
-  const j = Claude.json(text);
-  const map = {}; for (const r of j.th || []) map[r.i] = sanitizeTh(r.th);
-  return { map, terms: j.new_terms };
+  const meta = {};
+  const text = await Claude.call({ model, system, messages: [{ role: 'user', content: user }], max_tokens: 16000, meta });
+  if (meta.stop === 'refusal') return { map: {}, terms: [], refused: [...idxs] };
+  let j = null; try { j = Claude.json(text); } catch { }
+  if (Array.isArray(j?.th)) {
+    const map = {}; for (const r of j.th) map[r.i] = sanitizeTh(r.th);
+    return { map, terms: j.new_terms || [], refused: [] };
+  }
+  const cut = meta.stop === 'max_tokens';
+  if (idxs.length > 1 && (cut || /"th"\s*:/.test(text))) { // too long, or JSON with a typo: smaller pieces usually work
+    const half = Math.ceil(idxs.length / 2);
+    const a = await translateWithClaude(book, engine, paras, idxs.slice(0, half), prevContext);
+    const b = await translateWithClaude(book, engine, paras, idxs.slice(half), prevContext);
+    return { map: { ...a.map, ...b.map }, terms: [...a.terms, ...b.terms], refused: [...a.refused, ...b.refused] };
+  }
+  if (!retried) return translateWithClaude(book, engine, paras, idxs, prevContext, true);
+  const said = text.trim().replace(/\s+/g, ' ').slice(0, 120);
+  throw Object.assign(new Error(cut ? 'คำตอบยาวเกินจนถูกตัด' : said ? `โมเดลตอบว่า “${said}”` : 'โมเดลตอบกลับมาว่างเปล่า'), { skip: true });
 }
 
 const Jobs = {
@@ -368,7 +385,7 @@ const Jobs = {
     let tr = job.force ? null : await DB.get('trans', job.key);
     const engine = book.engine;
     if (!tr || tr.engine !== engine) tr = { engine, th: new Array(paras.length).fill(null) };
-    const todo = paras.map((p, i) => i).filter(i => tr.th[i] == null && paras[i].t !== 's');
+    const todo = paras.map((p, i) => i).filter(i => tr.th[i] == null && paras[i].t !== 's' && !tr.skip?.includes(i));
     paras.forEach((p, i) => { if (p.t === 's') tr.th[i] = p.en; });
     const total = paras.length; const st = this.status[job.key] = { done: total - todo.length, total };
     this.emit();
@@ -381,19 +398,26 @@ const Jobs = {
     } else {
       if (!book.glossary.length && book.engine !== 'free') { await Glossary.auto(book).catch(e => console.warn(e)); }
       const sub = paras.map((p, i) => ({ ...p, i })).filter(p => todo.includes(p.i));
+      let failed = 0, why = '';
       for (const chunk of chunkParas(sub)) {
         if (job.cancel) return;
         const idxs = chunk.map(k => sub[k].i);
         const prev = idxs[0] > 0 ? paras.slice(Math.max(0, idxs[0] - 2), idxs[0]).map(p => strip(p.en)).join('\n') : '';
         const fresh = await DB.get('books', job.bookId) || book; // glossary may have been edited
-        const { map, terms } = await translateWithClaude(fresh, engine, paras, idxs, prev);
-        let miss = idxs.filter(i => !map[i]);
-        if (miss.length && miss.length < idxs.length) { const r2 = await translateWithClaude(fresh, engine, paras, miss, prev); Object.assign(map, r2.map); }
+        let res;
+        try {
+          res = await translateWithClaude(fresh, engine, paras, idxs, prev);
+          const miss = idxs.filter(i => !res.map[i] && !res.refused.includes(i));
+          if (miss.length && miss.length < idxs.length) { const r2 = await translateWithClaude(fresh, engine, paras, miss, prev); Object.assign(res.map, r2.map); res.refused.push(...r2.refused); }
+        } catch (e) { if (!e.skip) throw e; failed += idxs.length; why = e.message; if (!res) continue; }
+        const { map, terms, refused } = res;
+        if (refused.length) { tr.skip = [...(tr.skip || []), ...refused]; failed += refused.length; why = 'โมเดลไม่รับแปลช่วงนี้'; }
         for (const i of idxs) if (map[i]) { tr.th[i] = map[i]; st.done++; }
         const latest = await DB.get('books', job.bookId) || fresh; // re-read: reading progress moves while we wait
         if (mergeTerms(latest, terms)) await DB.put('books', latest.id, latest);
         await save(); this.emit();
       }
+      if (failed) toast(`${book.chapters[job.ci].title}: แปลไม่ได้ ${failed} ย่อหน้า (ค้างเป็นอังกฤษ) · ${why}`, 10000);
     }
     const b2 = await DB.get('books', job.bookId);
     if (b2) { b2.done[job.ci] = tr.th.every(x => x != null) ? engine : 'partial'; await DB.put('books', b2.id, b2); Reader.book?.id === b2.id && (Reader.book.done = b2.done, Reader.book.glossary = b2.glossary); }
@@ -653,7 +677,7 @@ const Views = {
       try {
         let th;
         if (e === 'free') th = (await Free.many(paras.map(p => strip(p.en)))).map(esc);
-        else { const fake = paras.map(p => ({ ...p })); const { map } = await translateWithClaude(book, e, fake, fake.map((_, i) => i), ''); th = fake.map((_, i) => map[i] || '—'); }
+        else { const fake = paras.map(p => ({ ...p })); const { map } = await translateWithClaude(book, e, fake, fake.map((_, i) => i), ''); th = fake.map((_, i) => map[i] || '— (โมเดลไม่แปลย่อหน้านี้)'); }
         out.innerHTML = th.map(t => `<p>${t}</p>`).join('');
       } catch (err) { out.innerHTML = `<p class="mut">${esc(err.message)}</p>`; }
     })();
@@ -734,7 +758,7 @@ const Views = {
       try {
         let th;
         if (engine === 'free') th = (await Free.many(paras.map(p => strip(p.en)))).map(esc);
-        else { const { map } = await translateWithClaude({ title: 'ทดลองแปล', glossary: [] }, engine, paras, paras.map((_, i) => i), ''); th = paras.map((_, i) => map[i] || '—'); }
+        else { const { map } = await translateWithClaude({ title: 'ทดลองแปล', glossary: [] }, engine, paras, paras.map((_, i) => i), ''); th = paras.map((_, i) => map[i] || '— (โมเดลไม่แปลย่อหน้านี้)'); }
         out.innerHTML = th.map(t => `<p>${t}</p>`).join('');
       } catch (e) { out.innerHTML = `<p class="mut">${esc(e.message)}</p>`; }
       btn.disabled = false;
@@ -984,6 +1008,7 @@ const Reader = {
       let map = {};
       if (book.engine === 'free') (await Free.many(ids.map(i => strip(paras[i].en)))).forEach((t, k) => { map[ids[k]] = esc(t); });
       else map = (await translateWithClaude(book, book.engine, paras, ids, paras.slice(Math.max(0, ids[0] - 2), ids[0]).map(p => strip(p.en)).join('\n'))).map;
+      if (!Object.keys(map).length) throw new Error('โมเดลไม่รับแปลช่วงนี้');
       const tr = await DB.get('trans', key) || { engine: book.engine, th: new Array(paras.length).fill(null) };
       for (const i of ids) if (map[i]) tr.th[i] = map[i];
       await DB.put('trans', key, tr); this.onTrans(book.id, ci, tr);
